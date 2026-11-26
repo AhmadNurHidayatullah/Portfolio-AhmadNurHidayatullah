@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   motion,
   useMotionValue,
@@ -11,33 +11,77 @@ import { ArrowDown, Download, Sparkles } from "lucide-react";
 import { FaGithub, FaLinkedin } from "react-icons/fa";
 
 /* =========================================================
-   KONSTANTA
+   KONSTANTA (semua di luar komponen supaya referensinya stabil
+   dan tidak dibuat ulang di setiap render)
 ========================================================= */
 
 const HEX_CLIP =
   "polygon(50% 0%, 100% 25%, 100% 75%, 50% 100%, 0% 75%, 0% 25%)";
 const STACK = ["Web", "Software", "API", "Database", "Application", "UI/UX"];
+const MARQUEE_ITEMS = [...STACK, ...STACK];
+const WORDS = ["Programmer", "Application developer", "Web developer"];
 const EASE = [0.16, 1, 0.3, 1];
+
+const SOCIALS = [
+  {
+    href: "https://github.com/AhmadNurHidayatullah",
+    label: "GitHub",
+    Icon: FaGithub,
+  },
+  {
+    href: "https://www.linkedin.com/in/ahmad-nurhidayatullah-853502341",
+    label: "LinkedIn",
+    Icon: FaLinkedin,
+  },
+];
+
+/* Foto. Setelah file WebP/AVIF dibuat, isi path-nya di sini
+   (contoh: "/profil/bg.webp"). Biarkan "" kalau belum ada. */
+const PHOTO = {
+  png: "/profil/bg.png",
+  webp: "",
+  avif: "",
+};
 
 const focusRing =
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--accent)]";
 
 /* =========================================================
    HONEYCOMB CANVAS
-   Grid heksagon yang menyala mengikuti kursor / sentuhan,
-   meninggalkan jejak yang memudar. Saat idle, cahaya bergerak
-   sendiri dan sesekali ada sel yang menyala acak.
+   Perubahan performa (tampilan sama):
+   - Grid statis digambar SEKALI di canvas sendiri, bukan drawImage
+     di setiap frame.
+   - Fade bawah ditanam ke canvas (destination-in), bukan CSS mask
+     yang harus dikomposit ulang setiap frame.
+   - Loop berhenti saat hero keluar layar atau tab tidak terlihat
+     (sebelumnya jalan terus selama halaman terbuka).
+   - Di layar sentuh dibatasi ~30fps; peluruhan berbasis waktu sehingga
+     kecepatan pudar tetap sama.
+   - Tanpa sqrt/hypot untuk sel di luar radius.
+   - Resize hanya diproses kalau ukuran benar-benar berubah.
+   - Loop baru mulai sesaat setelah paint pertama agar tidak
+     bersaing dengan decode foto dan animasi masuk.
 ========================================================= */
 
-function Honeycomb({ reduced }) {
-  const canvasRef = useRef(null);
+const Honeycomb = memo(function Honeycomb({ reduced }) {
+  const wrapRef = useRef(null);
+  const baseRef = useRef(null);
+  const dynRef = useRef(null);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext("2d");
+    const wrap = wrapRef.current;
+    const baseCv = baseRef.current;
+    const cv = dynRef.current;
+    const bctx = baseCv.getContext("2d");
+    const ctx = cv.getContext("2d");
+
     const R = 26;
     const HW = Math.sqrt(3) * R;
     const ROW = 1.5 * R;
+    const RADIUS = 170;
+    const R2 = RADIUS * RADIUS;
+    const coarse = window.matchMedia("(pointer: coarse)").matches;
+    const minGap = coarse ? 30 : 0;
 
     let w = 0,
       h = 0,
@@ -45,28 +89,54 @@ function Honeycomb({ reduced }) {
       cols = 0,
       rows = 0,
       energy = new Float32Array(0),
-      base = null,
+      xs = new Float32Array(0),
+      ys = new Float32Array(0),
+      fade = null,
       raf = 0,
-      lastSpark = 0;
+      lastDraw = 0,
+      lastSpark = 0,
+      started = false,
+      inView = true;
     const pointer = { x: 0, y: 0, seen: -99999 };
 
-    const trace = (c, cx, cy, r) => {
+    const trace = (c, px, py, r) => {
       for (let i = 0; i < 6; i++) {
         const a = (Math.PI / 180) * (60 * i - 30);
-        const x = cx + r * Math.cos(a);
-        const y = cy + r * Math.sin(a);
+        const x = px + r * Math.cos(a);
+        const y = py + r * Math.sin(a);
         if (i === 0) c.moveTo(x, y);
         else c.lineTo(x, y);
       }
       c.closePath();
     };
-    const cx = (col, row) => col * HW + (row % 2 ? HW / 2 : 0) - HW / 2;
-    const cy = (row) => row * ROW;
 
-    const draw = (t, still) => {
+    const applyFade = (c) => {
+      c.globalCompositeOperation = "destination-in";
+      c.fillStyle = fade;
+      c.fillRect(0, 0, w, h);
+      c.globalCompositeOperation = "source-over";
+    };
+
+    /* grid statis: digambar sekali (dan saat tema berganti) */
+    const buildBase = () => {
+      bctx.setTransform(1, 0, 0, 1, 0, 0);
+      bctx.clearRect(0, 0, baseCv.width, baseCv.height);
+      bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      bctx.globalAlpha = 0.08;
+      bctx.strokeStyle = getComputedStyle(wrap).color;
+      bctx.lineWidth = 1;
+      bctx.beginPath();
+      for (let r = 0; r < rows; r++)
+        for (let c = 0; c < cols; c++)
+          trace(bctx, xs[r * cols + c], ys[r * cols + c], R - 1.5);
+      bctx.stroke();
+      bctx.globalAlpha = 1;
+      applyFade(bctx);
+    };
+
+    const draw = (t, dt, still) => {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(base, 0, 0);
+      ctx.clearRect(0, 0, cv.width, cv.height);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       const idle = t - pointer.seen > 2500;
@@ -78,89 +148,120 @@ function Honeycomb({ reduced }) {
         py = h * (0.5 + 0.32 * Math.sin(t / 1900 + 1));
         gain = 0.55;
       }
-      const radius = 170;
 
       if (!still && t - lastSpark > 650) {
         lastSpark = t;
         energy[Math.floor(Math.random() * energy.length)] = 0.9;
       }
 
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const i = r * cols + c;
-          const x = cx(c, r);
-          const y = cy(r);
-          let e = energy[i];
-          if (!still) {
-            const d = Math.hypot(x - px, y - py);
-            const target = d < radius ? Math.pow(1 - d / radius, 2) * gain : 0;
-            e = energy[i] = Math.max(e * 0.94, target);
+      const decay = Math.pow(0.94, dt / 16.667);
+      const n = rows * cols;
+
+      for (let i = 0; i < n; i++) {
+        let e = energy[i];
+        if (!still) {
+          const dx = xs[i] - px;
+          const dy = ys[i] - py;
+          const d2 = dx * dx + dy * dy;
+          let target = 0;
+          if (d2 < R2) {
+            const k = 1 - Math.sqrt(d2) / RADIUS;
+            target = k * k * gain;
           }
-          if (e > 0.02) {
-            ctx.beginPath();
-            trace(ctx, x, y, R - 1.5);
-            ctx.fillStyle = `rgba(245,184,0,${e * 0.3})`;
-            ctx.fill();
-            ctx.strokeStyle = `rgba(245,184,0,${0.15 + e * 0.7})`;
-            ctx.lineWidth = 1;
-            ctx.stroke();
-          }
+          e = energy[i] = Math.max(e * decay, target);
+        }
+        if (e > 0.02) {
+          ctx.beginPath();
+          trace(ctx, xs[i], ys[i], R - 1.5);
+          ctx.fillStyle = `rgba(245,184,0,${e * 0.3})`;
+          ctx.fill();
+          ctx.strokeStyle = `rgba(245,184,0,${0.15 + e * 0.7})`;
+          ctx.lineWidth = 1;
+          ctx.stroke();
         }
       }
+      applyFade(ctx);
     };
 
     const resize = () => {
-      const rect = canvas.parentElement.getBoundingClientRect();
-      w = rect.width;
-      h = rect.height;
+      const rect = wrap.getBoundingClientRect();
+      const nw = rect.width;
+      const nh = rect.height;
+      if (nw === 0 || nh === 0) return;
+      if (Math.abs(nw - w) < 0.5 && Math.abs(nh - h) < 0.5) return;
+
+      w = nw;
+      h = nh;
       dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
+      for (const c of [baseCv, cv]) {
+        c.width = Math.round(w * dpr);
+        c.height = Math.round(h * dpr);
+      }
       cols = Math.ceil(w / HW) + 2;
       rows = Math.ceil(h / ROW) + 2;
       energy = new Float32Array(cols * rows);
+      xs = new Float32Array(cols * rows);
+      ys = new Float32Array(cols * rows);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const i = r * cols + c;
+          xs[i] = c * HW + (r % 2 ? HW / 2 : 0) - HW / 2;
+          ys[i] = r * ROW;
+        }
+      }
 
-      base = document.createElement("canvas");
-      base.width = canvas.width;
-      base.height = canvas.height;
-      const b = base.getContext("2d");
-      b.scale(dpr, dpr);
-      b.globalAlpha = 0.08;
-      b.strokeStyle = getComputedStyle(canvas.parentElement).color;
-      b.lineWidth = 1;
-      b.beginPath();
-      for (let r = 0; r < rows; r++)
-        for (let c = 0; c < cols; c++) trace(b, cx(c, r), cy(r), R - 1.5);
-      b.stroke();
+      fade = ctx.createLinearGradient(0, 0, 0, h);
+      fade.addColorStop(0, "rgba(0,0,0,1)");
+      fade.addColorStop(0.55, "rgba(0,0,0,1)");
+      fade.addColorStop(1, "rgba(0,0,0,0)");
+
+      buildBase();
 
       if (reduced) {
         for (let k = 0; k < 14; k++)
           energy[Math.floor(Math.random() * energy.length)] = 0.55;
-        draw(0, true);
+        draw(0, 0, true);
       }
     };
 
     const onMove = (e) => {
-      const rect = canvas.getBoundingClientRect();
+      const rect = wrap.getBoundingClientRect();
       pointer.x = e.clientX - rect.left;
       pointer.y = e.clientY - rect.top;
       pointer.seen = performance.now();
     };
 
     const loop = (t) => {
-      draw(t, false);
       raf = requestAnimationFrame(loop);
+      if (t - lastDraw < minGap) return;
+      const dt = lastDraw ? Math.min(t - lastDraw, 100) : 16.667;
+      lastDraw = t;
+      draw(t, dt, false);
+    };
+
+    /* jalan hanya kalau terlihat */
+    const sync = () => {
+      const should = !reduced && started && inView && !document.hidden;
+      if (should && !raf) {
+        lastDraw = 0;
+        raf = requestAnimationFrame(loop);
+      } else if (!should && raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
     };
 
     resize();
     const ro = new ResizeObserver(resize);
-    ro.observe(canvas.parentElement);
+    ro.observe(wrap);
 
     /* gambar ulang grid saat tema berganti (terang <-> gelap) */
     let themeTimer = 0;
     const onTheme = () => {
       clearTimeout(themeTimer);
-      themeTimer = setTimeout(resize, 350);
+      themeTimer = setTimeout(() => {
+        if (w) buildBase();
+      }, 350);
     };
     const mo = new MutationObserver(onTheme);
     mo.observe(document.documentElement, {
@@ -170,45 +271,61 @@ function Honeycomb({ reduced }) {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     mq.addEventListener?.("change", onTheme);
 
+    let io = null;
+    let startTimer = 0;
     if (!reduced) {
+      io = new IntersectionObserver(([entry]) => {
+        inView = entry.isIntersecting;
+        sync();
+      });
+      io.observe(wrap);
+      document.addEventListener("visibilitychange", sync);
       window.addEventListener("pointermove", onMove, { passive: true });
       window.addEventListener("pointerdown", onMove, { passive: true });
-      raf = requestAnimationFrame(loop);
+      startTimer = setTimeout(() => {
+        started = true;
+        sync();
+      }, 500);
     }
 
     return () => {
       cancelAnimationFrame(raf);
+      clearTimeout(startTimer);
+      clearTimeout(themeTimer);
       ro.disconnect();
       mo.disconnect();
-      clearTimeout(themeTimer);
+      io?.disconnect();
       mq.removeEventListener?.("change", onTheme);
+      document.removeEventListener("visibilitychange", sync);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerdown", onMove);
     };
   }, [reduced]);
 
   return (
-    <canvas
-      ref={canvasRef}
+    <div
+      ref={wrapRef}
       aria-hidden="true"
-      className="pointer-events-none absolute inset-0 h-full w-full"
-      style={{
-        maskImage: "linear-gradient(to bottom, black 55%, transparent 100%)",
-        WebkitMaskImage:
-          "linear-gradient(to bottom, black 55%, transparent 100%)",
-      }}
-    />
+      className="pointer-events-none absolute inset-0"
+    >
+      <canvas
+        ref={baseRef}
+        className="absolute inset-0 h-full w-full"
+      />
+      <canvas ref={dynRef} className="absolute inset-0 h-full w-full" />
+    </div>
   );
-}
+});
 
 /* =========================================================
    KATA RAKSASA "PORTFOLIO" DI BELAKANG FOTO
    Pakai SVG textLength supaya selalu pas selebar container
    dan terlihat tinggi/condensed di ukuran apa pun.
    Mobile: dua baris (PORT / FOLIO). Desktop: satu baris.
+   (memo: tidak ikut render ulang)
 ========================================================= */
 
-function GiantWord() {
+const GiantWord = memo(function GiantWord() {
   const textProps = {
     className: "display-text",
     fontWeight: 900,
@@ -283,13 +400,15 @@ function GiantWord() {
       </svg>
     </>
   );
-}
+});
 
 /* =========================================================
    HELPERS
 ========================================================= */
 
-function useJakartaTime() {
+/* Jam dipisah jadi komponen sendiri: sebelumnya setState tiap 15 detik
+   membuat seluruh Home (SVG raksasa, canvas, dll.) ikut render ulang. */
+const JakartaClock = memo(function JakartaClock() {
   const [time, setTime] = useState("");
   useEffect(() => {
     const fmt = new Intl.DateTimeFormat("en-GB", {
@@ -297,13 +416,20 @@ function useJakartaTime() {
       minute: "2-digit",
       timeZone: "Asia/Jakarta",
     });
-    const tick = () => setTime(fmt.format(new Date()));
+    const tick = () => {
+      const next = fmt.format(new Date());
+      setTime((prev) => (prev === next ? prev : next));
+    };
     tick();
     const id = setInterval(tick, 15000);
     return () => clearInterval(id);
   }, []);
-  return time;
-}
+  return (
+    <span className="text-[var(--foreground)]">
+      {time ? `${time} WIB` : "WIB"}
+    </span>
+  );
+});
 
 /* Satu baris teks yang naik dari balik "mask" */
 function RevealLine({ children, delay = 0, reduced }) {
@@ -322,7 +448,7 @@ function RevealLine({ children, delay = 0, reduced }) {
 }
 
 /* Ikon heksagon bergaris */
-function HexIcon({ children }) {
+const HexIcon = memo(function HexIcon({ children }) {
   return (
     <span className="relative flex h-11 w-10 shrink-0 items-center justify-center text-[var(--accent)]">
       <svg
@@ -342,7 +468,7 @@ function HexIcon({ children }) {
       {children}
     </span>
   );
-}
+});
 
 /* =========================================================
    HOME
@@ -367,7 +493,7 @@ const twStyles = `
    - Tinggi satu baris dicadangkan, jadi layout tidak bergeser
    - Pembaca layar mendapat kalimat lengkap lewat `label`
    - prefers-reduced-motion: tampil statis tanpa animasi */
- function Typewriter({
+function Typewriter({
   words,
   label,
   startDelay = 1000,
@@ -395,7 +521,9 @@ const twStyles = `
   useEffect(() => {
     const node = ref.current;
     if (!node || reduced) return;
-    const observer = new IntersectionObserver(([entry]) => setInView(entry.isIntersecting));
+    const observer = new IntersectionObserver(([entry]) =>
+      setInView(entry.isIntersecting)
+    );
     observer.observe(node);
     return () => observer.disconnect();
   }, [reduced]);
@@ -438,7 +566,8 @@ const twStyles = `
 
   const full = words[state.word];
   const pausing =
-    (state.dir === 1 && state.len === full.length) || (state.dir === -1 && state.len === 0);
+    (state.dir === 1 && state.len === full.length) ||
+    (state.dir === -1 && state.len === 0);
 
   return (
     <span ref={ref} className="block min-h-[1.375em]">
@@ -446,7 +575,10 @@ const twStyles = `
       <span className="sr-only">{fullLabel}</span>
       <span aria-hidden="true">
         {full.slice(0, state.len)}
-        <span className="tw-caret" data-busy={active && !pausing ? "true" : "false"} />
+        <span
+          className="tw-caret"
+          data-busy={active && !pausing ? "true" : "false"}
+        />
       </span>
     </span>
   );
@@ -454,7 +586,6 @@ const twStyles = `
 
 export default function Home() {
   const reduced = useReducedMotion();
-  const time = useJakartaTime();
   const sectionRef = useRef(null);
 
   const scrollToProjects = () => {
@@ -509,6 +640,9 @@ export default function Home() {
           transition: { delay, duration: 0.7, ease: EASE },
         };
 
+  const photoClass =
+    "hero-photo h-full w-auto max-w-none select-none object-contain object-bottom";
+
   return (
     <section
       ref={sectionRef}
@@ -517,10 +651,10 @@ export default function Home() {
     >
       <style>{`
         @keyframes hero-marquee { to { transform: translateX(-50%); } }
-        .hero-marquee-track { animation: hero-marquee 38s linear infinite; }
+        .hero-marquee-track { animation: hero-marquee 38s linear infinite; will-change: transform; }
         .hero-marquee:hover .hero-marquee-track { animation-play-state: paused; }
         @media (prefers-reduced-motion: reduce) {
-          .hero-marquee-track { animation: none; }
+          .hero-marquee-track { animation: none; will-change: auto; }
         }
 
         /* Foto: semua sisi memudar halus supaya menyatu di mode terang maupun gelap.
@@ -559,7 +693,7 @@ export default function Home() {
       {/* ===== Honeycomb interaktif ===== */}
       <motion.div
         style={{ opacity: gridOpacity }}
-        className="pointer-events-none absolute inset-0"
+        className="pointer-events-none absolute inset-0 will-change-[opacity]"
       >
         <Honeycomb reduced={reduced} />
       </motion.div>
@@ -587,9 +721,7 @@ export default function Home() {
           <div className="flex items-center gap-3 font-medium tabular-nums">
             <span>Indonesia</span>
             <span className="h-px w-6 bg-[var(--border)]" />
-            <span className="text-[var(--foreground)]">
-              {time ? `${time} WIB` : "WIB"}
-            </span>
+            <JakartaClock />
           </div>
         </motion.div>
 
@@ -604,7 +736,7 @@ export default function Home() {
           {/* --- Kata raksasa PORTFOLIO --- */}
           <motion.div
             style={reduced ? undefined : { x: wordX, y: wordScrollY }}
-            className="pointer-events-none absolute inset-x-0 top-3 z-[1] sm:top-0 lg:h-[62%]"
+            className="pointer-events-none absolute inset-x-0 top-3 z-[1] will-change-transform sm:top-0 lg:h-[62%]"
           >
             <motion.div
               initial={reduced ? false : { opacity: 0, y: -24 }}
@@ -619,7 +751,7 @@ export default function Home() {
           {/* --- Foto (cutout, menimpa kata raksasa) --- */}
           <motion.div
             style={reduced ? undefined : { y: photoScrollY }}
-            className="pointer-events-none absolute inset-x-0 top-[12vw] z-[2] flex h-[104vw] justify-center sm:top-[8vw] sm:h-[66vw] lg:inset-x-auto lg:bottom-0 lg:left-[27%] lg:right-[15%] lg:top-auto lg:h-full"
+            className="pointer-events-none absolute inset-x-0 top-[12vw] z-[2] flex h-[104vw] justify-center will-change-transform sm:top-[8vw] sm:h-[66vw] lg:inset-x-auto lg:bottom-0 lg:left-[27%] lg:right-[15%] lg:top-auto lg:h-full"
           >
             <motion.div
               initial={reduced ? false : { opacity: 0, y: 60 }}
@@ -637,20 +769,36 @@ export default function Home() {
                     "radial-gradient(ellipse 42% 50% at 50% 38%, rgba(245,184,0,0.3), transparent 72%)",
                 }}
               />
-              <img
-                src="/profil/bg.png"
-                alt="Ahmad Nur Hidayatullah"
-                fetchPriority="high"
-                className="hero-photo h-full w-auto max-w-none select-none object-contain object-bottom"
-                draggable={false}
-              />
+              {PHOTO.webp || PHOTO.avif ? (
+                <picture className="contents">
+                  {PHOTO.avif && <source srcSet={PHOTO.avif} type="image/avif" />}
+                  {PHOTO.webp && <source srcSet={PHOTO.webp} type="image/webp" />}
+                  <img
+                    src={PHOTO.png}
+                    alt="Ahmad Nur Hidayatullah"
+                    fetchPriority="high"
+                    decoding="async"
+                    className={photoClass}
+                    draggable={false}
+                  />
+                </picture>
+              ) : (
+                <img
+                  src={PHOTO.png}
+                  alt="Ahmad Nur Hidayatullah"
+                  fetchPriority="high"
+                  decoding="async"
+                  className={photoClass}
+                  draggable={false}
+                />
+              )}
             </motion.div>
           </motion.div>
 
           {/* --- Teks kiri --- */}
           <motion.div
             style={reduced ? undefined : { y: textY }}
-            className="relative z-[3] pb-8 sm:pb-10 lg:max-w-[54%] lg:pb-12"
+            className="relative z-[3] pb-8 will-change-transform sm:pb-10 lg:max-w-[54%] lg:pb-12"
           >
             <p className="hero-legible mb-2 text-sm font-medium text-[var(--muted)]">
               Hi, I'm
@@ -670,18 +818,13 @@ export default function Home() {
 
             <motion.div {...fade(0.6)} className="mt-6 max-w-[34ch]">
               <h2 className="hero-legible text-[1.65rem] font-bold leading-tight tracking-[-0.02em] text-[var(--accent)] sm:text-3xl lg:text-4xl">
-    <Typewriter
-      words={["Programmer", "Application developer", "Web developer"]}
-      label="Programmer, application developer and web developer."
-      startDelay={1100}
-      reduced={reduced}
-    />
-  </h2>
-              {/* <p className="hero-legible mt-3 text-[15px] leading-7 text-[var(--muted)]">
-                Fresh IT graduate who builds functional, responsive and
-                easy-to-use digital products, from the database to the
-                interface.
-              </p> */}
+                <Typewriter
+                  words={WORDS}
+                  label="Programmer, application developer and web developer."
+                  startDelay={1100}
+                  reduced={reduced}
+                />
+              </h2>
             </motion.div>
 
             <motion.div
@@ -717,18 +860,7 @@ export default function Home() {
               </a>
 
               <div className="ml-1 flex items-center gap-1">
-                {[
-                  {
-                    href: "https://github.com/AhmadNurHidayatullah",
-                    label: "GitHub",
-                    Icon: FaGithub,
-                  },
-                  {
-                    href: "https://www.linkedin.com/in/ahmad-nurhidayatullah-853502341",
-                    label: "LinkedIn",
-                    Icon: FaLinkedin,
-                  },
-                ].map(({ href, label, Icon }) => (
+                {SOCIALS.map(({ href, label, Icon }) => (
                   <a
                     key={label}
                     href={href}
@@ -775,29 +907,6 @@ export default function Home() {
               </li>
             ))}
           </motion.ul>
-
-          {/* --- Kartu yang bisa digeser --- */}
-          {/* <motion.div
-            drag
-            dragSnapToOrigin
-            dragElastic={0.3}
-            whileDrag={{ scale: 1.05, rotate: -2 }}
-            whileHover={{ y: -3 }}
-            title="Drag me"
-            className="absolute right-3 top-[58vw] z-[4] w-48 cursor-grab border border-[var(--border)] bg-[var(--card)] p-4 shadow-[6px_6px_0_var(--accent)] active:cursor-grabbing sm:right-8 sm:top-[30vw] lg:bottom-[10%] lg:right-[19%] lg:top-auto"
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--muted-dark)]">
-                Currently learning
-              </span>
-              <span className="h-1.5 w-1.5 rounded-full bg-[#f5b800]" />
-            </div>
-            <div className="mt-3 flex items-center gap-2 text-sm font-bold text-[var(--foreground)]">
-              <span>React</span>
-              <span className="text-[var(--muted-dark)]">/</span>
-              <span>Next.js</span>
-            </div>
-          </motion.div> */}
         </div>
 
         {/* ================= BOTTOM ================= */}
@@ -843,7 +952,7 @@ export default function Home() {
                   aria-hidden={copy === 1}
                   className="flex shrink-0 items-center gap-8 pr-8"
                 >
-                  {[...STACK, ...STACK].map((item, i) => (
+                  {MARQUEE_ITEMS.map((item, i) => (
                     <li
                       key={`${copy}-${i}`}
                       className="flex items-center gap-3 text-sm font-semibold text-[var(--muted)]"
