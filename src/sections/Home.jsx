@@ -1,6 +1,8 @@
 import { memo, useEffect, useRef, useState } from "react";
 import {
-  motion,
+  LazyMotion,
+  domAnimation,
+  m,
   useMotionValue,
   useReducedMotion,
   useScroll,
@@ -20,7 +22,6 @@ const HEX_CLIP =
 const STACK = ["Web", "Software", "API", "Database", "Application", "UI/UX"];
 const MARQUEE_ITEMS = [...STACK, ...STACK];
 const WORDS = ["Programmer", "Application developer", "Web developer"];
-const EASE = [0.16, 1, 0.3, 1];
 
 const SOCIALS = [
   {
@@ -45,6 +46,42 @@ const PHOTO = {
 
 const focusRing =
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--accent)]";
+
+/* =========================================================
+   GATE ANIMASI AWAL
+   Animasi masuk, canvas, dan typewriter baru mulai setelah font
+   dan foto selesai di-decode. Sebelumnya semuanya jalan bersamaan
+   dengan download/decode foto dan font, sehingga frame animasi
+   awal patah-patah. Fallback 1.8 detik supaya tidak pernah macet.
+========================================================= */
+
+const HERO_EVENT = "hero-ready";
+const heroIsReady = () =>
+  !!document.getElementById("home")?.classList.contains("hero-ready");
+
+function whenHeroReady(cb, extra = 0) {
+  let timer = 0;
+  let fired = false;
+  const fire = () => {
+    if (fired) return;
+    fired = true;
+    window.removeEventListener(HERO_EVENT, fire);
+    timer = setTimeout(cb, extra);
+  };
+  if (heroIsReady()) fire();
+  else window.addEventListener(HERO_EVENT, fire);
+  const fallback = setTimeout(fire, 3000);
+  return () => {
+    fired = true;
+    window.removeEventListener(HERO_EVENT, fire);
+    clearTimeout(timer);
+    clearTimeout(fallback);
+  };
+}
+
+/* delay / durasi animasi CSS lewat custom property */
+const A = (d = 0, t) =>
+  t ? { "--d": `${d}s`, "--t": `${t}s` } : { "--d": `${d}s` };
 
 /* =========================================================
    HONEYCOMB CANVAS
@@ -272,7 +309,7 @@ const Honeycomb = memo(function Honeycomb({ reduced }) {
     mq.addEventListener?.("change", onTheme);
 
     let io = null;
-    let startTimer = 0;
+    let cancelStart = () => {};
     if (!reduced) {
       io = new IntersectionObserver(([entry]) => {
         inView = entry.isIntersecting;
@@ -282,15 +319,15 @@ const Honeycomb = memo(function Honeycomb({ reduced }) {
       document.addEventListener("visibilitychange", sync);
       window.addEventListener("pointermove", onMove, { passive: true });
       window.addEventListener("pointerdown", onMove, { passive: true });
-      startTimer = setTimeout(() => {
+      cancelStart = whenHeroReady(() => {
         started = true;
         sync();
-      }, 500);
+      }, 800);
     }
 
     return () => {
       cancelAnimationFrame(raf);
-      clearTimeout(startTimer);
+      cancelStart();
       clearTimeout(themeTimer);
       ro.disconnect();
       mo.disconnect();
@@ -432,17 +469,15 @@ const JakartaClock = memo(function JakartaClock() {
 });
 
 /* Satu baris teks yang naik dari balik "mask" */
-function RevealLine({ children, delay = 0, reduced }) {
+function RevealLine({ children, delay = 0 }) {
   return (
     <span className="block overflow-hidden py-[0.06em]">
-      <motion.span
-        className="block"
-        initial={reduced ? false : { y: "108%" }}
-        animate={{ y: 0 }}
-        transition={{ delay, duration: 0.95, ease: EASE }}
+      <span
+        className="hero-anim hero-line block"
+        style={A(delay, 0.95)}
       >
         {children}
-      </motion.span>
+      </span>
     </span>
   );
 }
@@ -514,8 +549,7 @@ function Typewriter({
   /* Jeda awal supaya tidak bentrok dengan animasi nama */
   useEffect(() => {
     if (reduced) return;
-    const id = setTimeout(() => setReady(true), startDelay);
-    return () => clearTimeout(id);
+    return whenHeroReady(() => setReady(true), startDelay);
   }, [reduced, startDelay]);
 
   useEffect(() => {
@@ -588,6 +622,36 @@ export default function Home() {
   const reduced = useReducedMotion();
   const sectionRef = useRef(null);
 
+  /* Mulai semua animasi masuk setelah font + foto siap */
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!el) return;
+    let done = false;
+    let raf = 0;
+    const go = () => {
+      if (done) return;
+      done = true;
+      raf = requestAnimationFrame(() => {
+        raf = requestAnimationFrame(() => {
+          el.classList.add("hero-ready");
+          window.dispatchEvent(new Event(HERO_EVENT));
+        });
+      });
+    };
+    const img = el.querySelector("img.hero-photo");
+    Promise.all(
+      [document.fonts?.ready, img?.decode?.()].map((p) =>
+        Promise.resolve(p).catch(() => {})
+      )
+    ).then(go);
+    const fallback = setTimeout(go, 1800);
+    return () => {
+      done = true;
+      clearTimeout(fallback);
+      cancelAnimationFrame(raf);
+    };
+  }, []);
+
   const scrollToProjects = () => {
     document
       .querySelector("#projects")
@@ -631,25 +695,42 @@ export default function Home() {
     by.set(0);
   };
 
-  const fade = (delay) =>
-    reduced
-      ? {}
-      : {
-          initial: { opacity: 0, y: 16 },
-          animate: { opacity: 1, y: 0 },
-          transition: { delay, duration: 0.7, ease: EASE },
-        };
-
   const photoClass =
     "hero-photo h-full w-auto max-w-none select-none object-contain object-bottom";
 
   return (
+    <LazyMotion features={domAnimation}>
     <section
       ref={sectionRef}
       id="home"
       className="noise relative min-h-screen overflow-hidden bg-[var(--background)] text-[var(--foreground)]"
     >
       <style>{`
+        /* Animasi masuk: murni CSS (transform/opacity) sehingga jalan di
+           compositor dan tidak terganggu kerja main thread. Ditahan
+           (paused) sampai section diberi class hero-ready. */
+        @keyframes hero-up { from { opacity: 0; transform: translate3d(0, 16px, 0); } to { opacity: 1; transform: none; } }
+        @keyframes hero-fade { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes hero-word { from { opacity: 0; transform: translate3d(0, -24px, 0); } to { opacity: 1; transform: none; } }
+        @keyframes hero-photo-in { from { opacity: 0; transform: translate3d(0, 60px, 0); } to { opacity: 1; transform: none; } }
+        @keyframes hero-line { from { transform: translate3d(0, 108%, 0); } to { transform: none; } }
+        .hero-anim {
+          animation-delay: var(--d, 0s);
+          animation-duration: var(--t, 0.7s);
+          animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+          animation-fill-mode: both;
+          animation-play-state: paused;
+        }
+        .hero-ready .hero-anim { animation-play-state: running; }
+        .hero-up { animation-name: hero-up; }
+        .hero-fade { animation-name: hero-fade; }
+        .hero-word { animation-name: hero-word; }
+        .hero-photo-in { animation-name: hero-photo-in; }
+        .hero-line { animation-name: hero-line; }
+        @media (prefers-reduced-motion: reduce) {
+          .hero-anim { animation: none !important; }
+        }
+
         @keyframes hero-marquee { to { transform: translateX(-50%); } }
         .hero-marquee-track { animation: hero-marquee 38s linear infinite; will-change: transform; }
         .hero-marquee:hover .hero-marquee-track { animation-play-state: paused; }
@@ -691,24 +772,18 @@ export default function Home() {
       `}</style>
 
       {/* ===== Honeycomb interaktif ===== */}
-      <motion.div
+      <m.div
         style={{ opacity: gridOpacity }}
         className="pointer-events-none absolute inset-0 will-change-[opacity]"
       >
         <Honeycomb reduced={reduced} />
-      </motion.div>
+      </m.div>
 
       <div className="container-custom relative z-10 flex min-h-screen flex-col pb-5 pt-24 sm:pt-28">
         {/* ================= TOP BAR ================= */}
-        <motion.div
-          {...(reduced
-            ? {}
-            : {
-                initial: { opacity: 0 },
-                animate: { opacity: 1 },
-                transition: { duration: 0.6 },
-              })}
-          className="relative z-20 flex items-center justify-between text-xs text-[var(--muted)]"
+        <m.div
+          style={A(0, 0.6)}
+          className="hero-anim hero-fade relative z-20 flex items-center justify-between text-xs text-[var(--muted)]"
         >
           <div className="flex items-center gap-2.5">
             <span className="relative flex h-2 w-2">
@@ -723,7 +798,7 @@ export default function Home() {
             <span className="h-px w-6 bg-[var(--border)]" />
             <JakartaClock />
           </div>
-        </motion.div>
+        </m.div>
 
         {/* =====================================================
             STAGE: kata raksasa, foto, dan teks saling bertumpuk
@@ -734,32 +809,31 @@ export default function Home() {
           className="relative flex flex-1 flex-col justify-end pt-[92vw] sm:pt-[56vw] lg:min-h-[max(640px,calc(100svh_-_12rem))] lg:pt-0"
         >
           {/* --- Kata raksasa PORTFOLIO --- */}
-          <motion.div
+          <m.div
             style={reduced ? undefined : { x: wordX, y: wordScrollY }}
             className="pointer-events-none absolute inset-x-0 top-3 z-[1] will-change-transform sm:top-0 lg:h-[62%]"
           >
-            <motion.div
-              initial={reduced ? false : { opacity: 0, y: -24 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.15, duration: 1, ease: EASE }}
-              className="lg:h-full"
+            <m.div
+              style={A(0.15, 1)}
+              className="hero-anim hero-word lg:h-full"
             >
               <GiantWord />
-            </motion.div>
-          </motion.div>
+            </m.div>
+          </m.div>
 
           {/* --- Foto (cutout, menimpa kata raksasa) --- */}
-          <motion.div
+          <m.div
             style={reduced ? undefined : { y: photoScrollY }}
             className="pointer-events-none absolute inset-x-0 top-[12vw] z-[2] flex h-[104vw] justify-center will-change-transform sm:top-[8vw] sm:h-[66vw] lg:inset-x-auto lg:bottom-0 lg:left-[27%] lg:right-[15%] lg:top-auto lg:h-full"
           >
-            <motion.div
-              initial={reduced ? false : { opacity: 0, y: 60 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.35, duration: 1.1, ease: EASE }}
+            <m.div
               style={reduced ? undefined : { x: photoX }}
-              className="relative flex h-full justify-center"
+              className="flex h-full justify-center"
             >
+              <div
+                style={A(0.35, 1.1)}
+                className="hero-anim hero-photo-in relative flex h-full justify-center"
+              >
               {/* Cahaya kuning di belakang badan */}
               <div
                 aria-hidden="true"
@@ -792,11 +866,12 @@ export default function Home() {
                   draggable={false}
                 />
               )}
-            </motion.div>
-          </motion.div>
+              </div>
+            </m.div>
+          </m.div>
 
           {/* --- Teks kiri --- */}
-          <motion.div
+          <m.div
             style={reduced ? undefined : { y: textY }}
             className="relative z-[3] pb-8 will-change-transform sm:pb-10 lg:max-w-[54%] lg:pb-12"
           >
@@ -808,15 +883,15 @@ export default function Home() {
               className="hero-legible display-text normal-case font-black leading-[0.95] tracking-[-0.04em] text-[clamp(2.5rem,11.5vw,4.5rem)] sm:text-[clamp(4rem,10vw,6.5rem)] lg:text-[clamp(3.4rem,6.3vw,6.25rem)]"
               aria-label="Ahmad Nur Hidayatullah"
             >
-              <RevealLine delay={0.1} reduced={reduced}>
+              <RevealLine delay={0.1}>
                 Ahmad Nur
               </RevealLine>
-              <RevealLine delay={0.22} reduced={reduced}>
+              <RevealLine delay={0.22}>
                 Hidayatullah
               </RevealLine>
             </h1>
 
-            <motion.div {...fade(0.6)} className="mt-6 max-w-[34ch]">
+            <m.div style={A(0.6)} className="hero-anim hero-up mt-6 max-w-[34ch]">
               <h2 className="hero-legible text-[1.65rem] font-bold leading-tight tracking-[-0.02em] text-[var(--accent)] sm:text-3xl lg:text-4xl">
                 <Typewriter
                   words={WORDS}
@@ -825,13 +900,13 @@ export default function Home() {
                   reduced={reduced}
                 />
               </h2>
-            </motion.div>
+            </m.div>
 
-            <motion.div
-              {...fade(0.75)}
-              className="mt-7 flex flex-wrap items-center gap-3"
+            <m.div
+              style={A(0.75)}
+              className="hero-anim hero-up mt-7 flex flex-wrap items-center gap-3"
             >
-              <motion.button
+              <m.button
                 onClick={scrollToProjects}
                 onPointerMove={onBtnMove}
                 onPointerLeave={onBtnLeave}
@@ -845,7 +920,7 @@ export default function Home() {
                   strokeWidth={2.5}
                   className="transition-transform duration-300 group-hover:translate-y-1"
                 />
-              </motion.button>
+              </m.button>
 
               <a
                 href="/cv/AhmadNurHidayatullah-Programmer.pdf"
@@ -873,13 +948,13 @@ export default function Home() {
                   </a>
                 ))}
               </div>
-            </motion.div>
-          </motion.div>
+            </m.div>
+          </m.div>
 
           {/* --- Tagline kanan (desktop) --- */}
-          <motion.div
-            {...fade(1)}
-            className="absolute right-0 top-[36%] z-[3] hidden max-w-[190px] items-center gap-3 lg:flex"
+          <m.div
+            style={A(1)}
+            className="hero-anim hero-up absolute right-0 top-[36%] z-[3] hidden max-w-[190px] items-center gap-3 lg:flex"
           >
             <HexIcon>
               <Sparkles size={15} />
@@ -887,12 +962,12 @@ export default function Home() {
             <p className="text-sm leading-snug text-[var(--muted)]">
               Building functional products people enjoy using.
             </p>
-          </motion.div>
+          </m.div>
 
           {/* --- Daftar keahlian kanan (desktop) --- */}
-          <motion.ul
-            {...fade(1.1)}
-            className="absolute bottom-6 right-0 z-[3] hidden w-44 lg:block"
+          <m.ul
+            style={A(1.1)}
+            className="hero-anim hero-up absolute bottom-6 right-0 z-[3] hidden w-44 lg:block"
           >
             {STACK.map((item) => (
               <li
@@ -906,19 +981,13 @@ export default function Home() {
                 {item}
               </li>
             ))}
-          </motion.ul>
+          </m.ul>
         </div>
 
         {/* ================= BOTTOM ================= */}
-        <motion.div
-          {...(reduced
-            ? {}
-            : {
-                initial: { opacity: 0 },
-                animate: { opacity: 1 },
-                transition: { delay: 1, duration: 0.7 },
-              })}
-          className="relative z-20 flex items-center gap-5 border-t border-[var(--border)] pt-4"
+        <m.div
+          style={A(1, 0.7)}
+          className="hero-anim hero-fade relative z-20 flex items-center gap-5 border-t border-[var(--border)] pt-4"
         >
           <button
             onClick={scrollToProjects}
@@ -968,8 +1037,9 @@ export default function Home() {
               ))}
             </div>
           </div>
-        </motion.div>
+        </m.div>
       </div>
     </section>
+    </LazyMotion>
   );
 }
